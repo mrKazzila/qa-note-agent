@@ -34,29 +34,71 @@ class DiffChunker:
             return ()
 
         chunks: list[DiffChunk] = []
+        buffered_file_patches: list[tuple[str, str]] = []
+        buffered_chars = 0
 
         for file_patch in _split_file_patches(patch=patch):
             file_path = _extract_file_path(file_patch=file_patch)
 
-            if len(file_patch) <= max_chunk_chars:
-                chunks.append(
-                    DiffChunk(
-                        content=file_patch.rstrip(),
-                        files=(file_path,),
-                        split_reason="file",
+            if len(file_patch) > max_chunk_chars:
+                if buffered_file_patches:
+                    chunks.append(
+                        _combine_file_patches(
+                            file_patches=buffered_file_patches,
+                        ),
+                    )
+                    buffered_file_patches = []
+                    buffered_chars = 0
+
+                chunks.extend(
+                    _split_large_file_patch(
+                        file_patch=file_patch,
+                        file_path=file_path,
+                        max_chunk_chars=max_chunk_chars,
                     ),
                 )
                 continue
 
-            chunks.extend(
-                _split_large_file_patch(
-                    file_patch=file_patch,
-                    file_path=file_path,
-                    max_chunk_chars=max_chunk_chars,
-                ),
+            candidate_chars = (
+                buffered_chars
+                + (1 if buffered_file_patches else 0)
+                + len(file_patch)
+            )
+
+            if (
+                buffered_file_patches
+                and candidate_chars > max_chunk_chars
+            ):
+                chunks.append(
+                    _combine_file_patches(
+                        file_patches=buffered_file_patches,
+                    ),
+                )
+                buffered_file_patches = []
+                buffered_chars = 0
+
+            buffered_file_patches.append((file_patch, file_path))
+            buffered_chars += len(file_patch)
+            if len(buffered_file_patches) > 1:
+                buffered_chars += 1
+
+        if buffered_file_patches:
+            chunks.append(
+                _combine_file_patches(file_patches=buffered_file_patches),
             )
 
         return tuple(chunks)
+
+
+def _combine_file_patches(
+    *,
+    file_patches: list[tuple[str, str]],
+) -> DiffChunk:
+    return DiffChunk(
+        content="\n".join(file_patch for file_patch, _ in file_patches),
+        files=tuple(file_path for _, file_path in file_patches),
+        split_reason="file",
+    )
 
 
 def _split_file_patches(*, patch: str) -> tuple[str, ...]:

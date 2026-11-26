@@ -39,6 +39,105 @@ index 1111111..2222222 100644
     assert "diff --git a/src/app.py b/src/app.py" in chunks[0].content
 
 
+def test_split_packs_file_patches_when_the_separator_fits_the_budget() -> None:
+    chunker = DiffChunker()
+    first_patch = """diff --git a/src/app.py b/src/app.py
+--- a/src/app.py
++++ b/src/app.py
+@@ -1 +1 @@
+-old
++new"""
+    second_patch = """diff --git a/tests/test_app.py b/tests/test_app.py
+--- a/tests/test_app.py
++++ b/tests/test_app.py
+@@ -1 +1 @@
+-old_test
++new_test"""
+    expected_content = f"{first_patch}\n{second_patch}"
+
+    chunks = chunker.split(
+        patch=f"{first_patch}\n{second_patch}",
+        max_chunk_chars=len(expected_content),
+    )
+
+    assert len(chunks) == 1
+    assert chunks[0].content == expected_content
+    assert chunks[0].files == ("src/app.py", "tests/test_app.py")
+    assert chunks[0].split_reason == "file"
+    assert len(chunks[0].content) == len(expected_content)
+
+
+def test_split_keeps_patches_separate_when_separator_exceeds_budget() -> None:
+    chunker = DiffChunker()
+    first_patch = """diff --git a/src/app.py b/src/app.py
+--- a/src/app.py
++++ b/src/app.py
+@@ -1 +1 @@
+-old
++new"""
+    second_patch = """diff --git a/tests/test_app.py b/tests/test_app.py
+--- a/tests/test_app.py
++++ b/tests/test_app.py
+@@ -1 +1 @@
+-old_test
++new_test"""
+    expected_content = f"{first_patch}\n{second_patch}"
+
+    chunks = chunker.split(
+        patch=f"{first_patch}\n{second_patch}",
+        max_chunk_chars=len(expected_content) - 1,
+    )
+
+    assert len(chunks) == 2
+    assert chunks[0].content == first_patch
+    assert chunks[1].content == second_patch
+    assert chunks[0].files == ("src/app.py",)
+    assert chunks[1].files == ("tests/test_app.py",)
+
+
+def test_split_flushes_packed_file_patches_around_a_large_patch() -> None:
+    chunker = DiffChunker()
+    large_line = "x" * 500
+    patch = f"""diff --git a/first.py b/first.py
+--- a/first.py
++++ b/first.py
+@@ -1 +1 @@
+-old
++new
+diff --git a/second.py b/second.py
+--- a/second.py
++++ b/second.py
+@@ -1 +1 @@
+-old
++new
+diff --git a/large.py b/large.py
+--- a/large.py
++++ b/large.py
+@@ -1 +1 @@
+-{large_line}
++{large_line}
+diff --git a/last.py b/last.py
+--- a/last.py
++++ b/last.py
+@@ -1 +1 @@
+-old
++new
+diff --git a/next.py b/next.py
+--- a/next.py
++++ b/next.py
+@@ -1 +1 @@
+-old
++new"""
+
+    chunks = chunker.split(patch=patch, max_chunk_chars=200)
+
+    assert len(chunks) > 2
+    assert chunks[0].files == ("first.py", "second.py")
+    assert chunks[-1].files == ("last.py", "next.py")
+    assert all(chunk.files == ("large.py",) for chunk in chunks[1:-1])
+    assert all(chunk.split_reason == "hard" for chunk in chunks[1:-1])
+
+
 def test_split_splits_patch_by_file_boundaries() -> None:
     chunker = DiffChunker()
     patch = """diff --git a/src/app.py b/src/app.py

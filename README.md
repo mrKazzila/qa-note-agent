@@ -218,6 +218,16 @@ Build chunked context for large diffs:
 qa-note-agent build-context-chunks --repo . --base origin/main --list
 ```
 
+Adjacent complete file patches are packed into the same chunk while their
+combined patch text, including the newline separator, fits the available
+budget. A chunk can therefore list multiple files; a file patch that exceeds
+the budget is still split on its own. Compare chunk counts with `--list` using
+the same refs and `--max-chunk-chars` value.
+
+`--max-chunk-chars` reserves space for shared context and chunk formatting, but
+does not guarantee the final rendered context length or a token limit. A long
+list of file paths can exceed that reserve.
+
 Print a specific chunk:
 
 ```bash
