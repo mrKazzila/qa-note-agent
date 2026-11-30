@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import typer
 
+from qa_note_agent.application.services.qa_note_generator import (
+    GenerationProgressStage,
+)
 from qa_note_agent.presentation.cli.commands.common.types import CLICommandFunc
 from qa_note_agent.presentation.cli.commands.qa_note.options import (
     GenerateQANoteOptions as Options,
@@ -20,7 +23,6 @@ def create_generate_qa_note_command(context: CliContext) -> CLICommandFunc:
         repo_path: Options.repo_path.annotation = Options.repo_path.default,
         base_ref: Options.base_ref.annotation = Options.base_ref.default,
         head_ref: Options.head_ref.annotation = Options.head_ref.default,
-        session_id: Options.session_id.annotation = Options.session_id.default,
         max_chunk_chars: Options.max_chunk_chars.annotation = (
             Options.max_chunk_chars.default
         ),
@@ -41,16 +43,37 @@ def create_generate_qa_note_command(context: CliContext) -> CLICommandFunc:
         ),
     ) -> None:
         """Generate QA note from local Git branch changes."""
+        typer.echo(
+            "Preparing Git diff and context chunks...",
+            err=True,
+        )
+
+        def report_progress(
+            stage: GenerationProgressStage,
+            current: int,
+            total: int,
+        ) -> None:
+            if stage == "chunk":
+                typer.echo(
+                    f"Analyzing chunk {current}/{total}...",
+                    err=True,
+                )
+            else:
+                typer.echo(
+                    f"Building final QA note ({current}/{total})...",
+                    err=True,
+                )
+
         qa_note = context.generate_qa_note_use_case.execute(
             repo_path=repo_path,
             base_ref=base_ref,
             head_ref=head_ref,
-            session_id=session_id,
             max_chunk_chars=max_chunk_chars,
             map_temperature=map_temperature,
             reduce_temperature=reduce_temperature,
             map_num_predict=map_num_predict,
             reduce_num_predict=reduce_num_predict,
+            progress_callback=report_progress,
         )
 
         if output_path is not None:

@@ -129,11 +129,10 @@ Create or update `env/.env`:
 
 ```env
 QA_NOTE_AGENT_APP__NAME=qa_note_agent
-QA_NOTE_AGENT_APP__VERSION=0.0.1
-QA_NOTE_AGENT_APP__LOG_LEVEL=INFO
+QA_NOTE_AGENT_APP__LOGGING__LEVEL=INFO
 QA_NOTE_AGENT_APP__DEBUG=false
-QA_NOTE_AGENT_APP__LOG_RENDERER=console
-QA_NOTE_AGENT_APP__USE_UTC_TIMESTAMPS=true
+QA_NOTE_AGENT_APP__LOGGING__RENDERER=console
+QA_NOTE_AGENT_APP__LOGGING__USE_UTC_TIMESTAMPS=true
 
 QA_NOTE_AGENT_LLM__PROVIDER=ollama
 QA_NOTE_AGENT_LLM__OLLAMA__BASE_URL=http://localhost:11434
@@ -171,11 +170,33 @@ TELEMETRY_ENABLED=false
 LANGFUSE_ENABLE_EXPERIMENTAL_FEATURES=false
 ```
 
+The CLI reads `env/.env` relative to the current working directory when the
+file exists; process environment variables take precedence. Without the file,
+the CLI uses environment variables and defaults. The application ignores
+unrecognized settings in this shared file, which can also contain Docker
+Compose variables. The version shown in CLI help comes from the installed
+package metadata and does not need to be set in `.env`.
+
 Langfuse is optional. If `QA_NOTE_AGENT_LANGFUSE__PUBLIC_KEY` and
 `QA_NOTE_AGENT_LANGFUSE__SECRET_KEY` are not set, tracing stays disabled.
 When configured, the `generate` command creates a parent trace for the
 QA-note run and nested generation observations for each Ollama call, then
 flushes the trace before the CLI exits.
+
+Traces contain only allowlisted technical metadata such as counts, durations,
+boolean flags, and fixed error codes. Prompts, model responses, Git diffs,
+repository paths, branch names, and exception messages are not exported. Runs
+are not grouped into Langfuse sessions.
+
+Disabling Langfuse does not disable the LLM request: Git context is still sent
+to the configured Ollama endpoint. Use a trusted local endpoint for sensitive
+repositories, or otherwise verify that the configured server is trusted to
+receive repository data.
+
+If the configured Ollama server is unavailable, the CLI prints a short
+connection error and suggests how to check the local service or remote URL.
+Set `QA_NOTE_AGENT_APP__DEBUG=true` to include the full traceback while
+troubleshooting.
 
 The same `env/.env` file is also used for local Langfuse Docker services.
 Start them with:
@@ -228,6 +249,22 @@ the same refs and `--max-chunk-chars` value.
 does not guarantee the final rendered context length or a token limit. A long
 list of file paths can exceed that reserve.
 
+`generate` and `build-context-chunks` print preparation and progress messages
+to stderr. Generation reports each chunk and the final QA-note step, while
+keeping the Markdown result on stdout or in the requested output file.
+
+`build-context-chunks` and `generate` stream Git's patch output and keep the
+resulting patch chunks in a temporary file, so Python does not need to hold the
+whole diff or every rendered chunk in memory. These commands still scan the
+entire diff before listing or selecting a chunk, and require temporary disk
+space for the chunk data. Git itself, branch metadata, and the final LLM
+findings are outside this memory bound; commands that print a full context
+still necessarily write that output.
+
+The non-chunked `build-context` and `analyze-branch` commands still use the
+existing in-memory patch API; this streaming behavior applies to
+`build-context-chunks` and `generate`.
+
 Print a specific chunk:
 
 ```bash
@@ -248,23 +285,39 @@ Write the result to a file:
 qa-note-agent generate --repo . --base origin/main --output qa-note.md
 ```
 
+Generated notes are always marked as drafts and should be checked against the
+diff before use. The tool asks Ollama for structured JSON, then locally
+validates its shape, size limits, source paths, and finding references before
+rendering Markdown. Model text and paths are escaped as plain text; the
+renderer does not create active links or HTML from them.
+Structured output is required; if the configured Ollama version or model does
+not accept the schema format, generation fails instead of falling back to
+free-form text.
+
+If the model returns invalid data, an unknown source/reference, or a response
+that exceeds a limit, `generate` exits with a safe error code and does not
+print the raw model response. It does not create or overwrite the requested
+`--output` file on that failure. A schema-valid response is not proof that its
+claims are true or that the model resisted every prompt injection. The checks
+validate structure and source provenance, not semantic correctness; review the
+draft manually because model behavior varies.
+
+An empty diff is handled without calling Ollama. If Git context is truncated,
+the generated note contains a warning; the CLI also reports it when writing to
+an output file.
+
 Tune generation limits:
 
 ```bash
 qa-note-agent generate \
   --repo . \
   --base origin/main \
-  --session-id qa-note:feature-branch \
   --max-chunk-chars 12000 \
   --map-temperature 0.1 \
   --reduce-temperature 0.2 \
   --map-num-predict 800 \
   --reduce-num-predict 1400
 ```
-
-If `--session-id` is omitted, the CLI derives a stable Langfuse session ID
-from the repo path and selected refs. This groups repeated runs for the same
-comparison into one Langfuse session.
 
 ## Notes
 

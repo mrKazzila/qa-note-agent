@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from qa_note_agent.config.settings.base import Settings
 from qa_note_agent.entrypoints.cli.dependencies import create_cli_context
+from qa_note_agent.infrastructure.config import Settings
 from qa_note_agent.infrastructure.observability.logger_setup import (
     setup_logging,
 )
@@ -19,4 +19,8 @@ def create_application(*, settings: Settings) -> Typer:
 
     context = create_cli_context(settings=settings)
 
-    return create_app(context=context)
+    return create_app(
+        name=settings.app.name,
+        version=settings.app.version,
+        context=context,
+    )

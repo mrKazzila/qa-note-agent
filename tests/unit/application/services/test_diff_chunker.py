@@ -1,8 +1,48 @@
 from __future__ import annotations
 
+from io import StringIO
+
 import pytest
 
 from qa_note_agent.application.services.diff_chunker import DiffChunker
+
+
+class _GeneratedLargeLineStream:
+    def __init__(self, *, repeated_chars: int) -> None:
+        self._prefix = (
+            "diff --git a/large.py b/large.py\n"
+            "--- a/large.py\n"
+            "+++ b/large.py\n"
+            "@@ -1 +1 @@\n+"
+        )
+        self._repeated_chars = repeated_chars
+        self._suffix = "\n"
+        self.max_read_size = 0
+
+    def read(self, size: int = -1) -> str:
+        assert size >= 0
+        self.max_read_size = max(self.max_read_size, size)
+        parts: list[str] = []
+        remaining = size
+
+        while remaining:
+            if self._prefix:
+                take = min(remaining, len(self._prefix))
+                parts.append(self._prefix[:take])
+                self._prefix = self._prefix[take:]
+            elif self._repeated_chars:
+                take = min(remaining, self._repeated_chars)
+                parts.append("x" * take)
+                self._repeated_chars -= take
+            elif self._suffix:
+                take = min(remaining, len(self._suffix))
+                parts.append(self._suffix[:take])
+                self._suffix = self._suffix[take:]
+            else:
+                break
+            remaining -= take
+
+        return "".join(parts)
 
 
 def test_split_returns_empty_tuple_for_empty_patch() -> None:
@@ -18,6 +58,75 @@ def test_split_rejects_non_positive_max_chunk_chars() -> None:
 
     with pytest.raises(ValueError, match="max_chunk_chars"):
         chunker.split(patch="diff", max_chunk_chars=0)
+
+
+def test_iter_chunks_preserves_long_line_without_reading_it_whole() -> None:
+    repeated_chars = 2_000_000
+    stream = _GeneratedLargeLineStream(repeated_chars=repeated_chars)
+
+    chunks = tuple(
+        DiffChunker().iter_chunks(
+            stream=stream,
+            max_chunk_chars=200,
+        ),
+    )
+
+    assert len(chunks) > 10_000
+    assert all(len(chunk.content) <= 200 for chunk in chunks)
+    assert all(chunk.split_reason == "hard" for chunk in chunks)
+    assert sum(chunk.content.count("x") for chunk in chunks) == repeated_chars
+    assert chunks[0].content.startswith("# NOTE:")
+    assert stream.max_read_size == 64 * 1024
+
+
+def test_iter_chunks_recognizes_file_boundaries_across_short_reads() -> None:
+    first_patch = "diff --git a/one.py b/one.py\n--- a/one.py\n"
+    second_patch = "diff --git a/two.py b/two.py\n--- a/two.py\n"
+
+    class _ShortReadStream:
+        def __init__(self, text: str) -> None:
+            self._stream = StringIO(text)
+
+        def read(self, size: int = -1) -> str:
+            return self._stream.read(min(size, 3))
+
+    chunks = tuple(
+        DiffChunker().iter_chunks(
+            stream=_ShortReadStream(first_patch + second_patch),
+            max_chunk_chars=100,
+        ),
+    )
+
+    assert len(chunks) == 1
+    assert chunks[0].files == ("one.py", "two.py")
+    expected_content = first_patch.rstrip() + "\n" + second_patch.rstrip()
+    assert chunks[0].content == expected_content
+
+
+def test_split_hard_splits_a_file_with_an_oversized_header() -> None:
+    header_line = "x" * 500
+    patch = (
+        "diff --git a/large.py b/large.py\n"
+        "--- a/large.py\n"
+        "+++ b/large.py\n"
+        f"{header_line}\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new"
+    )
+
+    chunks = DiffChunker().split(patch=patch, max_chunk_chars=200)
+    hard_split_marker = (
+        "# NOTE: this diff chunk was split inside a large hunk "
+        "for `large.py`.\n"
+    )
+
+    assert len(chunks) > 2
+    assert all(chunk.split_reason == "hard" for chunk in chunks)
+    assert all(len(chunk.content) <= 200 for chunk in chunks)
+    assert "".join(
+        chunk.content.removeprefix(hard_split_marker) for chunk in chunks
+    ) == patch
 
 
 def test_split_keeps_small_file_patch_as_single_chunk() -> None:

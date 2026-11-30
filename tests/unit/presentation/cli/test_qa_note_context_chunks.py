@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from qa_note_agent.application.dtos.llm import (
     LlmGenerateRequest,
     LlmGenerateResponse,
 )
+from qa_note_agent.application.errors import QaNoteGuardrailError
 from qa_note_agent.application.services.diff_chunker import DiffChunker
+from qa_note_agent.application.services.guarded_qa_llm import GuardedQaLlm
 from qa_note_agent.application.services.qa_note_generator import (
     QaNoteGenerator,
 )
@@ -25,7 +29,6 @@ from qa_note_agent.application.use_cases.build_qa_note_context_chunks import (
 from qa_note_agent.application.use_cases.generate_qa_note import (
     GenerateQaNoteUseCase,
 )
-from qa_note_agent.config.settings.base import Settings
 from qa_note_agent.domain.branch_changes import (
     BranchChanges,
     ChangedFile,
@@ -55,7 +58,71 @@ class _RecordingLlmClient:
 
     def generate(self, request: LlmGenerateRequest) -> LlmGenerateResponse:
         self.requests.append(request)
-        return LlmGenerateResponse(text=f"response {len(self.requests)}")
+        prompt_data = json.loads(request.prompt)
+        if isinstance(prompt_data, dict):
+            return LlmGenerateResponse(text='{"findings":[]}')
+
+        return LlmGenerateResponse(
+            text=(
+                '{"summary":[],"what_changed":[],"what_to_test":[],'
+                '"regression_risks":[],"edge_cases":[],"notes":[]}'
+            ),
+        )
+
+
+class _InvalidLlmClient:
+    def generate(self, request: LlmGenerateRequest) -> LlmGenerateResponse:
+        del request
+        return LlmGenerateResponse(text="private-invalid-model-response")
+
+
+def _create_app(
+    changes: BranchChanges,
+    llm_client: _RecordingLlmClient | _InvalidLlmClient,
+):
+    analyze_use_case = _FixedAnalyzeBranchChangesUseCase(changes)
+    chunks_use_case = BuildQaNoteContextChunksUseCase(
+        diff_chunker=DiffChunker(),
+    )
+    generate_use_case = GenerateQaNoteUseCase(
+        analyze_branch_changes_use_case=analyze_use_case,
+        build_qa_note_context_chunks_use_case=chunks_use_case,
+        qa_note_generator=QaNoteGenerator(
+            guarded_qa_llm=GuardedQaLlm(llm_client=llm_client),
+        ),
+    )
+    context = CliContext(
+        analyze_branch_changes_use_case=analyze_use_case,
+        build_qa_note_context_use_case=BuildQaNoteContextUseCase(),
+        build_qa_note_context_chunks_use_case=chunks_use_case,
+        generate_qa_note_use_case=generate_use_case,
+    )
+    return create_app(name="qa_note_agent", version="0.0.1", context=context)
+
+
+def _branch_changes(patch: str, *, files_changed: int = 1) -> BranchChanges:
+    return BranchChanges(
+        base_ref="main",
+        head_ref="feature",
+        merge_base="abc123",
+        commits=(),
+        changed_files=tuple(
+            ChangedFile(path=f"src/file_{index}.py", status="M")
+            for index in range(files_changed)
+        ),
+        stats=ChangeStats(
+            files_changed=files_changed,
+            insertions=1 if files_changed else 0,
+            deletions=1 if files_changed else 0,
+            binary_files=0,
+        ),
+        stat_raw=(
+            "1 file changed, 1 insertion(+), 1 deletion(-)"
+            if files_changed
+            else "0 files changed"
+        ),
+        patch=patch,
+    )
 
 
 def test_chunk_commands_and_generate_use_packed_chunks() -> None:
@@ -119,16 +186,17 @@ diff --git a/tests/test_next.py b/tests/test_next.py
     generate_use_case = GenerateQaNoteUseCase(
         analyze_branch_changes_use_case=analyze_use_case,
         build_qa_note_context_chunks_use_case=chunks_use_case,
-        qa_note_generator=QaNoteGenerator(llm_client=llm_client),
+        qa_note_generator=QaNoteGenerator(
+            guarded_qa_llm=GuardedQaLlm(llm_client=llm_client),
+        ),
     )
     context = CliContext(
-        settings=Settings(environment="test"),
         analyze_branch_changes_use_case=analyze_use_case,
         build_qa_note_context_use_case=BuildQaNoteContextUseCase(),
         build_qa_note_context_chunks_use_case=chunks_use_case,
         generate_qa_note_use_case=generate_use_case,
     )
-    app = create_app(context=context)
+    app = create_app(name="qa_note_agent", version="0.0.1", context=context)
     runner = CliRunner()
     common_args = [
         "--repo",
@@ -185,3 +253,152 @@ diff --git a/tests/test_next.py b/tests/test_next.py
     assert large_line[-100:] in rendered_chunks
     assert generate_result.exit_code == 0, generate_result.output
     assert len(llm_client.requests) == len(expected_chunk_set.chunks) + 1
+    assert generate_result.stderr.splitlines() == [
+        "Preparing Git diff and context chunks...",
+        *(
+            f"Analyzing chunk {index}/{len(expected_chunk_set.chunks)}..."
+            for index in range(1, len(expected_chunk_set.chunks) + 1)
+        ),
+        (
+            "Building final QA note "
+            f"({len(expected_chunk_set.chunks) + 1}/"
+            f"{len(expected_chunk_set.chunks) + 1})..."
+        ),
+    ]
+    assert "# For QA" in generate_result.stdout
+    assert "**Draft**" in generate_result.stdout
+    assert generate_result.stdout.endswith(
+        f"Chunks analyzed: {len(expected_chunk_set.chunks)}\n",
+    )
+    assert "Analyzing chunk" not in generate_result.stdout
+    assert list_result.stderr.splitlines() == [
+        "Preparing Git diff and context chunks...",
+        f"Prepared {len(expected_chunk_set.chunks)} context chunks.",
+    ]
+
+
+def test_invalid_model_response_stops_before_final_stage() -> None:
+    changes = _branch_changes(
+        """diff --git a/src/app.py b/src/app.py
+--- a/src/app.py
++++ b/src/app.py
+@@ -1 +1 @@
+-old
++new""",
+    )
+    app = _create_app(changes, _InvalidLlmClient())
+    runner = CliRunner()
+
+    result = runner.invoke(
+        app,
+        ["generate", "--repo", ".", "--base", "main"],
+    )
+
+    assert result.exit_code != 0
+    assert "Analyzing chunk 1/1..." in result.stderr
+    assert "Building final QA note" not in result.stderr
+    assert "private-invalid-model-response" not in result.output
+    assert isinstance(result.exception, QaNoteGuardrailError)
+    assert result.exception.code == "invalid_json"
+
+
+def test_generate_does_not_report_llm_steps_when_diff_is_empty() -> None:
+    llm_client = _RecordingLlmClient()
+    app = _create_app(
+        _branch_changes("", files_changed=0),
+        llm_client,
+    )
+    runner = CliRunner()
+
+    result = runner.invoke(
+        app,
+        ["generate", "--repo", ".", "--base", "main"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert result.stderr.splitlines() == [
+        "Preparing Git diff and context chunks...",
+    ]
+    assert llm_client.requests == []
+
+
+@pytest.mark.parametrize("output_exists", [False, True])
+def test_invalid_generation_does_not_create_or_overwrite_output(
+    tmp_path: Path,
+    output_exists: bool,
+) -> None:
+    patch = """diff --git a/src/app.py b/src/app.py
+--- a/src/app.py
++++ b/src/app.py
+@@ -1 +1 @@
+-old
++new"""
+    app = _create_app(
+        _branch_changes(patch),
+        _InvalidLlmClient(),
+    )
+    output_path = tmp_path / "qa-note.md"
+    if output_exists:
+        output_path.write_text("existing note\n", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "generate",
+            "--repo",
+            ".",
+            "--base",
+            "main",
+            "--output",
+            str(output_path),
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert "private-invalid-model-response" not in result.output
+    assert isinstance(result.exception, QaNoteGuardrailError)
+    assert result.exception.code == "invalid_json"
+    if output_exists:
+        assert output_path.read_text(encoding="utf-8") == "existing note\n"
+    else:
+        assert not output_path.exists()
+
+
+def test_truncation_warning_is_in_stdout_and_written_note(
+    tmp_path: Path,
+) -> None:
+    patch = """diff --git a/src/app.py b/src/app.py
+--- a/src/app.py
++++ b/src/app.py
+@@ -1 +1 @@
+-old
++new"""
+    changes = _branch_changes(patch, files_changed=81)
+    runner = CliRunner()
+
+    stdout_result = runner.invoke(
+        _create_app(changes, _RecordingLlmClient()),
+        ["generate", "--repo", ".", "--base", "main"],
+    )
+    output_path = tmp_path / "qa-note.md"
+    file_result = runner.invoke(
+        _create_app(changes, _RecordingLlmClient()),
+        [
+            "generate",
+            "--repo",
+            ".",
+            "--base",
+            "main",
+            "--output",
+            str(output_path),
+        ],
+    )
+
+    assert stdout_result.exit_code == 0, stdout_result.output
+    assert "Git context was truncated" in stdout_result.stdout
+    assert "Context was truncated." not in stdout_result.stdout
+    assert file_result.exit_code == 0, file_result.output
+    assert "Context was truncated." in file_result.stdout
+    assert "Git context was truncated" in output_path.read_text(
+        encoding="utf-8",
+    )
