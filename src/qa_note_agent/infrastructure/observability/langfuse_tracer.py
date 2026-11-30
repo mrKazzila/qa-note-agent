@@ -1,32 +1,69 @@
 from __future__ import annotations
 
-import re
+import math
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from types import TracebackType
 from typing import Any
 
 import structlog
-from langfuse import Langfuse, propagate_attributes
+from langfuse import Langfuse
 
 from qa_note_agent.application.ports.tracing import (
     NullTracer,
     TraceHandle,
     Tracer,
 )
-from qa_note_agent.config.settings.langfuse import LangfuseSettings
+from qa_note_agent.infrastructure.config.langfuse import LangfuseSettings
 
 logger = structlog.get_logger(__name__)
 
-_SECRET_PATTERNS = (
-    re.compile(
-        r"(?i)\b(api[_-]?key|secret|token|password|authorization)\b"
-        r"([^\S\r\n]*[:=][^\S\r\n]*)([^\s\"'`]+)",
-    ),
-    re.compile(r"\b(sk|pk)-lf-[A-Za-z0-9_-]+\b"),
-    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._-]+\b"),
+_NUMERIC_TRACE_FIELDS = frozenset(
+    {
+        "max_chunk_chars",
+        "map_temperature",
+        "reduce_temperature",
+        "map_num_predict",
+        "reduce_num_predict",
+        "changed_files_count",
+        "chunk_count",
+        "eval_count",
+        "prompt_eval_count",
+        "total_duration",
+        "duration_ms",
+    },
 )
-_REDACTED = "[REDACTED]"
+_BOOLEAN_TRACE_FIELDS = frozenset(
+    {"context_truncated", "used_llm"},
+)
+_FIXED_TRACE_VALUES = {
+    "provider": frozenset({"ollama"}),
+    "path": frozenset({"/api/generate"}),
+    "error_code": frozenset(
+        {
+            "request_failed",
+            "model_not_found",
+            "connection_failed",
+            "timeout",
+            "invalid_response",
+        },
+    ),
+}
+_MODEL_PARAMETER_FIELDS = frozenset(
+    {
+        "temperature",
+        "top_p",
+        "top_k",
+        "num_predict",
+        "repeat_penalty",
+        "seed",
+    },
+)
+_USAGE_FIELDS = frozenset({"input", "output", "total"})
+_SAFE_OBSERVATION_NAMES = frozenset(
+    {"qa-note.generate", "ollama.generate"},
+)
 
 
 @dataclass(slots=True)
@@ -47,20 +84,26 @@ class LangfuseTraceHandle(TraceHandle):
 
         payload: dict[str, Any] = {}
 
-        if input_data is not None:
-            payload["input"] = _sanitize_for_tracing(input_data)
+        del input_data, model, status_message
+
         if output is not None:
             payload["output"] = _sanitize_for_tracing(output)
         if metadata is not None:
             payload["metadata"] = _sanitize_for_tracing(metadata)
-        if model is not None:
-            payload["model"] = model
         if model_parameters is not None:
-            payload["model_parameters"] = model_parameters
+            safe_parameters = _sanitize_model_parameters(model_parameters)
+            if safe_parameters:
+                payload["model_parameters"] = safe_parameters
         if usage_details is not None:
-            payload["usage_details"] = usage_details
-        if status_message is not None:
-            payload["status_message"] = status_message
+            safe_usage = {
+                key: value
+                for key, value in usage_details.items()
+                if key in _USAGE_FIELDS
+                and isinstance(value, int)
+                and not isinstance(value, bool)
+            }
+            if safe_usage:
+                payload["usage_details"] = safe_usage
 
         if payload:
             self._observation.update(**payload)
@@ -79,20 +122,23 @@ class LangfuseTracer:
         name: str,
         input_data: Any | None = None,
         metadata: Any | None = None,
-        session_id: str | None = None,
     ) -> Iterator[TraceHandle]:
         with self._client.start_as_current_observation(
-            name=name,
+            name=_safe_observation_name(name),
             as_type="span",
-            input=_sanitize_for_tracing(input_data),
             metadata=_sanitize_for_tracing(metadata),
         ) as observation:
-            if session_id is None:
+            del input_data
+            caught_error: BaseException | None = None
+            error_traceback: TracebackType | None = None
+            try:
                 yield LangfuseTraceHandle(observation)
-                return
+            except BaseException as error:
+                caught_error = error
+                error_traceback = error.__traceback__
 
-            with propagate_attributes(session_id=session_id):
-                yield LangfuseTraceHandle(observation)
+        if caught_error is not None:
+            raise caught_error.with_traceback(error_traceback) from None
 
     @contextmanager
     def start_generation(
@@ -105,14 +151,27 @@ class LangfuseTracer:
         model_parameters: dict[str, Any] | None = None,
     ) -> Iterator[TraceHandle]:
         with self._client.start_as_current_observation(
-            name=name,
+            name=_safe_observation_name(name),
             as_type="generation",
-            model=model,
-            input=_sanitize_for_tracing(input_data),
+            model="ollama",
             metadata=_sanitize_for_tracing(metadata),
-            model_parameters=model_parameters,
         ) as observation:
-            yield LangfuseTraceHandle(observation)
+            del input_data, model
+            caught_error: BaseException | None = None
+            error_traceback: TracebackType | None = None
+            try:
+                safe_parameters = _sanitize_model_parameters(
+                    model_parameters,
+                )
+                if safe_parameters:
+                    observation.update(model_parameters=safe_parameters)
+                yield LangfuseTraceHandle(observation)
+            except BaseException as error:
+                caught_error = error
+                error_traceback = error.__traceback__
+
+        if caught_error is not None:
+            raise caught_error.with_traceback(error_traceback) from None
 
     def flush(self) -> None:
         try:
@@ -121,7 +180,6 @@ class LangfuseTracer:
             logger.warning(
                 "langfuse_flush_failed",
                 error_type=type(error).__name__,
-                error_message=str(error),
             )
 
     def get_current_trace_id(self) -> str | None:
@@ -145,9 +203,11 @@ def create_tracer(settings: LangfuseSettings) -> Tracer:
         )
         return NullTracer()
 
+    secret_key = settings.secret_key
+    assert secret_key is not None
     client = Langfuse(
         public_key=settings.public_key,
-        secret_key=settings.secret_key,
+        secret_key=secret_key.get_secret_value(),
         base_url=settings.base_url,
         environment=settings.environment,
         sample_rate=settings.sample_rate,
@@ -158,35 +218,57 @@ def create_tracer(settings: LangfuseSettings) -> Tracer:
 
 
 def _sanitize_for_tracing(value: Any) -> Any:
-    if value is None:
+    if not isinstance(value, dict):
         return None
 
-    if isinstance(value, str):
-        return _sanitize_string(value)
-
-    if isinstance(value, dict):
-        return {
-            str(key): _sanitize_for_tracing(nested_value)
-            for key, nested_value in value.items()
-        }
-
-    if isinstance(value, tuple):
-        return tuple(_sanitize_for_tracing(item) for item in value)
-
-    if isinstance(value, list):
-        return [_sanitize_for_tracing(item) for item in value]
-
-    return value
-
-
-def _sanitize_string(value: str) -> str:
-    redacted = value
-
-    for pattern in _SECRET_PATTERNS:
-        if pattern.pattern.startswith("(?i)\\b(api"):
-            redacted = pattern.sub(r"\1\2" + _REDACTED, redacted)
+    sanitized: dict[str, int | float | bool | str] = {}
+    for key, nested_value in value.items():
+        if not isinstance(key, str):
             continue
 
-        redacted = pattern.sub(_REDACTED, redacted)
+        if key in _NUMERIC_TRACE_FIELDS:
+            if _is_finite_number(nested_value):
+                sanitized[key] = nested_value
+            continue
 
-    return redacted
+        if key in _BOOLEAN_TRACE_FIELDS and isinstance(nested_value, bool):
+            sanitized[key] = nested_value
+            continue
+
+        allowed_values = _FIXED_TRACE_VALUES.get(key)
+        if (
+            allowed_values is not None
+            and isinstance(nested_value, str)
+            and nested_value in allowed_values
+        ):
+            sanitized[key] = nested_value
+
+    return sanitized
+
+
+def _sanitize_model_parameters(
+    parameters: dict[str, Any] | None,
+) -> dict[str, str | None | int | float | list[str]]:
+    if parameters is None:
+        return {}
+
+    return {
+        key: value
+        for key, value in parameters.items()
+        if key in _MODEL_PARAMETER_FIELDS and _is_finite_number(value)
+    }
+
+
+def _safe_observation_name(name: str) -> str:
+    if name in _SAFE_OBSERVATION_NAMES:
+        return name
+
+    return "qa-note.generate"
+
+
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and math.isfinite(value)

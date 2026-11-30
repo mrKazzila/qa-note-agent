@@ -14,7 +14,9 @@ def render_qa_note_stdout(note: QaNote) -> str:
         f"Chunks analyzed: {note.chunks_count}",
     ]
 
-    if note.was_context_truncated:
+    if note.was_context_truncated and "Git context was truncated" not in (
+        note.content
+    ):
         lines.append("Context was truncated.")
 
     return "\n".join(lines)
